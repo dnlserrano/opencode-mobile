@@ -392,19 +392,7 @@ nonisolated extension DictationEngine {
             let (sequence, builder) = AsyncStream<AnalyzerInput>.makeStream()
             input.connect(converter: BufferConverter(from: inputFormat, to: loaded.format), builder: builder)
             try await loaded.analyzer.start(inputSequence: sequence)
-            return AsyncThrowingStream { continuation in
-              let task = Task {
-                do {
-                  for try await result in loaded.transcriber.results {
-                    continuation.yield(DictationResult(text: String(result.text.characters), isFinal: result.isFinal))
-                  }
-                  continuation.finish()
-                } catch {
-                  continuation.finish(throwing: error)
-                }
-              }
-              continuation.onTermination = { _ in task.cancel() }
-            }
+            return loaded.results()
           },
           finish: { try? await loaded.analyzer.finalizeAndFinishThroughEndOfInput() },
           cancel: { await loaded.analyzer.cancelAndFinishNow() }
@@ -414,63 +402,148 @@ nonisolated extension DictationEngine {
   }
 }
 
+/// The transcriber the composer speaks into: `SpeechTranscriber` where the
+/// device supports it, or `DictationTranscriber` for the locales it lacks.
+private enum SelectedModule {
+  case speech(SpeechTranscriber)
+  case dictation(DictationTranscriber)
+
+  var modules: [any SpeechModule] {
+    switch self {
+    case let .speech(module): [module]
+    case let .dictation(module): [module]
+    }
+  }
+
+  var selectedLocales: [Locale] {
+    switch self {
+    case let .speech(module): module.selectedLocales
+    case let .dictation(module): module.selectedLocales
+    }
+  }
+
+  /// The module's results as the composer's own shape: finalized text and
+  /// the current volatile tail, each replacing the previous element.
+  func results() -> AsyncThrowingStream<DictationResult, Error> {
+    AsyncThrowingStream { continuation in
+      let task = Task {
+        do {
+          switch self {
+          case let .speech(transcriber):
+            for try await result in transcriber.results {
+              continuation.yield(DictationResult(text: String(result.text.characters), isFinal: result.isFinal))
+            }
+          case let .dictation(transcriber):
+            for try await result in transcriber.results {
+              continuation.yield(DictationResult(text: String(result.text.characters), isFinal: result.isFinal))
+            }
+          }
+          continuation.finish()
+        } catch {
+          continuation.finish(throwing: error)
+        }
+      }
+      continuation.onTermination = { _ in task.cancel() }
+    }
+  }
+}
+
 /// A transcriber and its analyzer with the model loaded, and the audio
 /// format it takes. Used by one recording's closures.
 nonisolated private final class LoadedSpeech: @unchecked Sendable {
-  let transcriber: SpeechTranscriber
+  let selected: SelectedModule
   let analyzer: SpeechAnalyzer
   let format: AVAudioFormat
 
-  init(transcriber: SpeechTranscriber, analyzer: SpeechAnalyzer, format: AVAudioFormat) {
-    self.transcriber = transcriber
+  init(selected: SelectedModule, analyzer: SpeechAnalyzer, format: AVAudioFormat) {
+    self.selected = selected
     self.analyzer = analyzer
     self.format = format
+  }
+
+  /// Starts the results only after the analyzer is running, as the Share
+  /// Sheet does: the analyzer buffers what it hears until then.
+  func results() -> AsyncThrowingStream<DictationResult, Error> {
+    selected.results()
   }
 }
 
 /// The speech model's locale, install and audio format, resolved once.
 private actor SpeechSetup {
+  /// Which transcriber serves the locale: `SpeechTranscriber` when it
+  /// supports the language, `DictationTranscriber` when only it does.
+  /// Devices without Apple Intelligence report no usable
+  /// `SpeechTranscriber.supportedLocales`, so dictation there is the
+  /// dictation engine's, not an unsupported-language error.
+  private enum Kind {
+    case speech
+    case dictation
+  }
+
+  private struct Choice {
+    var kind: Kind
+    var locale: Locale
+
+    func makeModule() -> SelectedModule {
+      switch kind {
+      case .speech:
+        .speech(
+          SpeechTranscriber(
+            locale: locale,
+            transcriptionOptions: [],
+            // fastResults trades a little accuracy in the volatile tail for
+            // much earlier feedback; finals correct it.
+            reportingOptions: [.volatileResults, .fastResults],
+            attributeOptions: []
+          )
+        )
+      case .dictation:
+        .dictation(DictationTranscriber(locale: locale, preset: .progressiveLongDictation))
+      }
+    }
+  }
+
   /// A new analyzer with the model loaded, ready for audio.
   func loadedModel() async throws -> LoadedSpeech {
-    let (transcriber, format) = try await setup()
-    let analyzer = SpeechAnalyzer(modules: [transcriber])
+    let (selected, format) = try await setup()
+    let analyzer = SpeechAnalyzer(modules: selected.modules)
     // Loads the model now rather than when the audio arrives.
     try await analyzer.prepareToAnalyze(in: format)
-    return LoadedSpeech(transcriber: transcriber, analyzer: analyzer, format: format)
+    return LoadedSpeech(selected: selected, analyzer: analyzer, format: format)
   }
 
   /// The first `supportedLocales` query alone measured ~350 ms.
-  private var locale: Locale?
+  private var choice: Choice?
   private var format: AVAudioFormat?
   /// One shared install: every load joins it instead of racing duplicate
   /// AssetInventory requests and downloads. Reset on failure so a later
   /// attempt retries.
   private var installTask: Task<Void, Error>?
 
-  /// A transcriber for the cached locale, its model installed, and the
+  /// A transcriber for the cached choice, its model installed, and the
   /// analyzer's input format.
-  func setup() async throws -> (SpeechTranscriber, AVAudioFormat) {
-    let locale: Locale
-    if let cached = self.locale {
-      locale = cached
+  func setup() async throws -> (SelectedModule, AVAudioFormat) {
+    let choice: Choice
+    if let cached = self.choice {
+      choice = cached
     } else {
-      locale = try await Self.bestLocale()
-      self.locale = locale
+      choice = try await Self.bestChoice()
+      self.choice = choice
     }
-    let transcriber = Self.makeTranscriber(locale: locale)
-    try await installIfNeeded(for: transcriber)
-    if let format { return (transcriber, format) }
-    guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+    let selected = choice.makeModule()
+    try await installIfNeeded(for: selected)
+    if let format { return (selected, format) }
+    guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: selected.modules) else {
       throw DictationError.audioFormatUnavailable
     }
     self.format = format
-    return (transcriber, format)
+    return (selected, format)
   }
 
-  private func installIfNeeded(for transcriber: SpeechTranscriber) async throws {
+  private func installIfNeeded(for selected: SelectedModule) async throws {
     let task = installTask ?? Task {
-      try await Self.makeRoomForLocale(of: transcriber)
-      if let installation = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+      try await Self.makeRoomForLocale(of: selected)
+      if let installation = try await AssetInventory.assetInstallationRequest(supporting: selected.modules) {
         try await installation.downloadAndInstall()
       }
     }
@@ -487,8 +560,8 @@ private actor SpeechSetup {
   /// speech locales. Installing one more fails with "Too many locales,
   /// maximum 5", so when the reservations are full, release the ones the
   /// transcriber doesn't need before asking for its assets.
-  private static func makeRoomForLocale(of transcriber: SpeechTranscriber) async throws {
-    let needed = Set(transcriber.selectedLocales.map { $0.identifier(.bcp47) })
+  private static func makeRoomForLocale(of selected: SelectedModule) async throws {
+    let needed = Set(selected.selectedLocales.map { $0.identifier(.bcp47) })
     let reserved = await AssetInventory.reservedLocales
     guard reserved.count >= AssetInventory.maximumReservedLocales else { return }
     for locale in reserved where !needed.contains(locale.identifier(.bcp47)) {
@@ -496,30 +569,32 @@ private actor SpeechSetup {
     }
   }
 
-  private static func makeTranscriber(locale: Locale) -> SpeechTranscriber {
-    SpeechTranscriber(
-      locale: locale,
-      transcriptionOptions: [],
-      // fastResults trades a little accuracy in the volatile tail for
-      // much earlier feedback; finals correct it.
-      reportingOptions: [.volatileResults, .fastResults],
-      attributeOptions: []
-    )
+  private static func bestChoice() async throws -> Choice {
+    let current = Locale.current
+    let speechSupported = await SpeechTranscriber.supportedLocales
+    if let matched = match(current, in: speechSupported) {
+      return Choice(kind: .speech, locale: matched)
+    }
+    // A device without Apple Intelligence may have no `SpeechTranscriber`
+    // locales at all; the dictation engine covers them.
+    let dictationSupported = await DictationTranscriber.supportedLocales
+    if let matched = match(current, in: dictationSupported) {
+      return Choice(kind: .dictation, locale: matched)
+    }
+    if let english = speechSupported.first(where: { $0.identifier(.bcp47) == "en-US" }) {
+      return Choice(kind: .speech, locale: english)
+    }
+    if let english = dictationSupported.first(where: { $0.identifier(.bcp47) == "en-US" }) {
+      return Choice(kind: .dictation, locale: english)
+    }
+    throw DictationError.localeUnsupported
   }
 
-  private static func bestLocale() async throws -> Locale {
-    let supported = await SpeechTranscriber.supportedLocales
-    let current = Locale.current
-    if supported.contains(where: { $0.identifier(.bcp47) == current.identifier(.bcp47) }) {
-      return current
+  private static func match(_ current: Locale, in supported: [Locale]) -> Locale? {
+    if let exact = supported.first(where: { $0.identifier(.bcp47) == current.identifier(.bcp47) }) {
+      return exact
     }
-    if let sameLanguage = supported.first(where: { $0.language.languageCode == current.language.languageCode }) {
-      return sameLanguage
-    }
-    guard let english = supported.first(where: { $0.identifier(.bcp47) == "en-US" }) else {
-      throw DictationError.localeUnsupported
-    }
-    return english
+    return supported.first(where: { $0.language.languageCode == current.language.languageCode })
   }
 }
 

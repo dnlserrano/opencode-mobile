@@ -739,6 +739,10 @@ extra attempts; the identity is observational only (network-resilience.md).
   retries it (docs/voice.md). Category and preferences are set inside the holder's
   activation, so another holder's release can't deactivate between them.
   `BufferConverter` resamples any input format to 16 kHz mono Int16 PCM for `SpeechAnalyzer`.
+  `SpeechSetup` picks the transcriber per session from `Locale.current`:
+  `SpeechTranscriber` when it supports the locale, else `DictationTranscriber`
+  (devices without Apple Intelligence report no usable `SpeechTranscriber`
+  locales); `en-US` is the last fallback before `localeUnsupported`.
 - **Holding the session ready.** `AVAudioEngine` and the tap stop at once (the orange dot
   clears), but activating or deactivating play-and-record restarts the AirPods stream, a
   half-second blip in whatever plays. So the session stays active for a while after a
